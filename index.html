@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Location-Aware Driving Companion — GPS Test</title>
+<style>
+  :root { color-scheme: light; font-family: Arial, sans-serif; }
+  body { margin: 0; padding: 18px; background: #f4f6f8; color: #1f2937; }
+  main { max-width: 850px; margin: 0 auto; }
+  h1 { font-size: 1.55rem; margin: 0 0 6px; }
+  h2 { font-size: 1.15rem; margin: 0 0 12px; }
+  .intro { color: #4b5563; margin: 0 0 18px; }
+  section { background: white; border: 1px solid #d7dde5; border-radius: 10px; padding: 16px; margin: 14px 0; }
+  button, .file-label { display: inline-block; border: 0; border-radius: 7px; padding: 11px 15px; margin: 4px 5px 4px 0; background: #1d4ed8; color: white; font-size: 0.95rem; cursor: pointer; }
+  button.secondary { background: #475569; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=file] { max-width: 100%; margin: 8px 0; }
+  .status { padding: 10px; border-radius: 7px; background: #eef2f7; margin-top: 10px; overflow-wrap: anywhere; }
+  .status.good { background: #e8f5e9; color: #14532d; }
+  .status.warn { background: #fff7e6; color: #854d0e; }
+  .readings { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-top: 12px; }
+  .reading { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; padding: 11px; }
+  .reading .label { display: block; color: #64748b; font-size: .82rem; margin-bottom: 5px; }
+  .reading strong { font-size: 1.05rem; overflow-wrap: anywhere; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: .92rem; }
+  th, td { border-bottom: 1px solid #e5e7eb; text-align: left; padding: 9px 7px; vertical-align: top; }
+  th { background: #f8fafc; }
+  .reached { color: #15803d; font-weight: bold; }
+  #commentary { min-height: 48px; white-space: pre-wrap; line-height: 1.45; }
+  .small { font-size: .85rem; color: #64748b; line-height: 1.4; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Location-Aware Driving Companion</h1>
+  <p class="intro">Android GPS connection test and POI commentary prototype</p>
+
+  <section>
+    <h2>1. GPS position from Android</h2>
+    <p class="small">This page requests location updates from Chrome. During development, MockLoc should supply the simulated position through Android location services. GPS readings are displayed only; they do not trigger commentary in this version.</p>
+    <button id="startGps">Start GPS Updates</button>
+    <button id="stopGps" class="secondary" disabled>Stop GPS Updates</button>
+    <div id="gpsStatus" class="status">GPS has not been started.</div>
+    <div class="readings">
+      <div class="reading"><span class="label">Latitude</span><strong id="latitude">—</strong></div>
+      <div class="reading"><span class="label">Longitude</span><strong id="longitude">—</strong></div>
+      <div class="reading"><span class="label">Accuracy</span><strong id="accuracy">—</strong></div>
+      <div class="reading"><span class="label">Last update</span><strong id="updated">—</strong></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. Load POI content</h2>
+    <p class="small">Select the poi_data.csv file. The CSV must contain these headers: POI_ID, POI_Name, Latitude, Longitude, Commentary_Text, Language.</p>
+    <input type="file" id="csvFile" accept=".csv,text/csv">
+    <br>
+    <button id="loadCsv">Load POI CSV</button>
+    <div id="csvStatus" class="status">No POI file loaded.</div>
+    <div id="poiTable"></div>
+  </section>
+
+  <section>
+    <h2>3. Commentary simulation (existing test)</h2>
+    <p class="small">This preserves the earlier percentage-based test. It is separate from the GPS test above.</p>
+    <button id="startSimulation">Start Simulation</button>
+    <button id="stopSimulation" class="secondary" disabled>Stop Simulation</button>
+    <div id="simulationStatus" class="status">Simulation has not started.</div>
+    <h3>Current commentary</h3>
+    <div id="commentary">No commentary delivered yet.</div>
+  </section>
+</main>
+<script>
+'use strict';
+
+let poiList = [];
+let gpsWatchId = null;
+let simulationTimer = null;
+let simulationProgress = 0;
+let simulationStep = 0;
+
+const requiredHeaders = ['POI_ID', 'POI_Name', 'Latitude', 'Longitude', 'Commentary_Text', 'Language'];
+const byId = id => document.getElementById(id);
+
+function setStatus(id, message, kind = '') {
+  const el = byId(id);
+  el.textContent = message;
+  el.className = 'status' + (kind ? ' ' + kind : '');
+}
+
+function parseCSV(text) {
+  const rows = [];
+  let row = [], field = '', inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else field += ch;
+    } else {
+      if (ch === '"') inQuotes = true;
+      else if (ch === ',') { row.push(field); field = ''; }
+      else if (ch === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+      else if (ch !== '\r') field += ch;
+    }
+  }
+  if (field.length || row.length) { row.push(field); rows.push(row); }
+  return rows.filter(r => r.some(v => String(v).trim() !== ''));
+}
+
+function loadCSV() {
+  const file = byId('csvFile').files[0];
+  if (!file) { setStatus('csvStatus', 'Please select poi_data.csv first.', 'warn'); return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const rows = parseCSV(String(reader.result || '').replace(/^\uFEFF/, ''));
+      if (rows.length < 2) throw new Error('The CSV does not contain any POI data rows.');
+      const headers = rows[0].map(h => h.trim());
+      const missing = requiredHeaders.filter(h => !headers.includes(h));
+      if (missing.length) throw new Error('Missing required column(s): ' + missing.join(', '));
+      const indexes = Object.fromEntries(requiredHeaders.map(h => [h, headers.indexOf(h)]));
+      const loaded = rows.slice(1).map((r, i) => {
+        const get = h => String(r[indexes[h]] ?? '').trim();
+        const lat = Number(get('Latitude'));
+        const lon = Number(get('Longitude'));
+        if (!get('POI_ID') || !get('POI_Name')) throw new Error('Missing POI_ID or POI_Name on CSV data row ' + (i + 2) + '.');
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180)
+          throw new Error('Invalid latitude or longitude on CSV data row ' + (i + 2) + '.');
+        return { id: get('POI_ID'), name: get('POI_Name'), latitude: lat, longitude: lon,
+          commentary: get('Commentary_Text'), language: get('Language'), reached: false };
+      });
+      poiList = loaded;
+      displayPOIs();
+      setStatus('csvStatus', poiList.length + ' POIs loaded successfully.', 'good');
+      byId('commentary').textContent = 'No commentary delivered yet.';
+      setStatus('simulationStatus', 'POI data loaded. Ready for the percentage-based simulation.');
+    } catch (err) {
+      setStatus('csvStatus', 'CSV load error: ' + err.message, 'warn');
+    }
+  };
+  reader.onerror = () => setStatus('csvStatus', 'The selected CSV file could not be read.', 'warn');
+  reader.readAsText(file);
+}
+
+function displayPOIs() {
+  if (!poiList.length) { byId('poiTable').innerHTML = ''; return; }
+  let html = '<table><thead><tr><th>POI ID</th><th>POI Name</th><th>Latitude</th><th>Longitude</th><th>Status</th></tr></thead><tbody>';
+  poiList.forEach(p => {
+    html += '<tr><td>' + escapeHtml(p.id) + '</td><td>' + escapeHtml(p.name) + '</td><td>' + p.latitude + '</td><td>' + p.longitude + '</td><td class="' + (p.reached ? 'reached' : '') + '">' + (p.reached ? 'REACHED' : 'Pending') + '</td></tr>';
+  });
+  byId('poiTable').innerHTML = html + '</tbody></table>';
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+function startGPS() {
+  if (!('geolocation' in navigator)) {
+    setStatus('gpsStatus', 'This browser does not provide the Geolocation API.', 'warn');
+    return;
+  }
+  if (gpsWatchId !== null) return;
+  setStatus('gpsStatus', 'Requesting location permission and waiting for a GPS update…');
+  gpsWatchId = navigator.geolocation.watchPosition(position => {
+    const c = position.coords;
+    byId('latitude').textContent = c.latitude.toFixed(6);
+    byId('longitude').textContent = c.longitude.toFixed(6);
+    byId('accuracy').textContent = Number.isFinite(c.accuracy) ? '±' + Math.round(c.accuracy) + ' m' : 'Not reported';
+    byId('updated').textContent = new Date(position.timestamp).toLocaleTimeString();
+    setStatus('gpsStatus', 'Receiving location updates from Android. Timestamp: ' + new Date(position.timestamp).toLocaleString(), 'good');
+  }, error => {
+    let message;
+    if (error.code === 1) message = 'Location permission denied. Allow location access for Chrome in Android Settings, then try again.';
+    else if (error.code === 2) message = 'Position unavailable. Check that Android location is enabled and MockLoc is providing a position.';
+    else if (error.code === 3) message = 'Location request timed out. Try again while MockLoc is running.';
+    else message = 'Location error: ' + error.message;
+    setStatus('gpsStatus', message, 'warn');
+    stopGPS(false);
+  }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+  byId('startGps').disabled = true;
+  byId('stopGps').disabled = false;
+}
+
+function stopGPS(showMessage = true) {
+  if (gpsWatchId !== null) navigator.geolocation.clearWatch(gpsWatchId);
+  gpsWatchId = null;
+  byId('startGps').disabled = false;
+  byId('stopGps').disabled = true;
+  if (showMessage) setStatus('gpsStatus', 'GPS updates stopped.');
+}
+
+function speakCommentary(poi) {
+  byId('commentary').textContent = poi.commentary || '(This POI has no commentary text.)';
+  if (!poi.commentary || !('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(poi.commentary);
+  if (poi.language) utterance.lang = poi.language;
+  window.speechSynthesis.speak(utterance);
+}
+
+function startSimulation() {
+  if (!poiList.length) { setStatus('simulationStatus', 'Load the POI CSV before starting the simulation.', 'warn'); return; }
+  stopSimulation(false);
+  poiList.forEach(p => p.reached = false);
+  displayPOIs();
+  simulationProgress = 0;
+  simulationStep = 0;
+  setStatus('simulationStatus', 'Simulation running. Progress: 0%');
+  byId('startSimulation').disabled = true;
+  byId('stopSimulation').disabled = false;
+  simulationTimer = setInterval(() => {
+    simulationProgress += 1;
+    const nextTrigger = Math.round(((simulationStep + 1) / (poiList.length + 1)) * 100);
+    if (simulationStep < poiList.length && simulationProgress >= nextTrigger) {
+      const poi = poiList[simulationStep];
+      poi.reached = true;
+      displayPOIs();
+      speakCommentary(poi);
+      simulationStep++;
+    }
+    setStatus('simulationStatus', 'Simulation running. Progress: ' + simulationProgress + '%');
+    if (simulationProgress >= 100) {
+      stopSimulation(false);
+      setStatus('simulationStatus', 'Simulation complete. ' + simulationStep + ' of ' + poiList.length + ' POIs reached.', 'good');
+    }
+  }, 1000);
+}
+
+function stopSimulation(showMessage = true) {
+  if (simulationTimer !== null) clearInterval(simulationTimer);
+  simulationTimer = null;
+  byId('startSimulation').disabled = false;
+  byId('stopSimulation').disabled = true;
+  if (showMessage) setStatus('simulationStatus', 'Simulation stopped.');
+}
+
+byId('loadCsv').addEventListener('click', loadCSV);
+byId('startGps').addEventListener('click', startGPS);
+byId('stopGps').addEventListener('click', () => stopGPS(true));
+byId('startSimulation').addEventListener('click', startSimulation);
+byId('stopSimulation').addEventListener('click', () => stopSimulation(true));
+window.addEventListener('pagehide', () => { stopGPS(false); stopSimulation(false); });
+</script>
+</body>
+</html>
