@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Location-Aware Driving Companion — GPS Test</title>
+<title>Sunday Drive — Geographic POI Trigger Test</title>
 <style>
   :root { color-scheme: light; font-family: Arial, sans-serif; }
   body { margin: 0; padding: 18px; background: #f4f6f8; color: #1f2937; }
@@ -33,26 +33,28 @@
 </head>
 <body>
 <main>
-  <h1>Location-Aware Driving Companion</h1>
-  <p class="intro">Android GPS connection test and POI commentary prototype</p>
+  <h1>Sunday Drive</h1>
+  <p class="intro">Android GPS and geographic POI commentary prototype — MVP 1.0</p>
 
   <section>
     <h2>1. GPS position from Android</h2>
-    <p class="small">This page requests location updates from Chrome. During development, MockLoc should supply the simulated position through Android location services. GPS readings are displayed only; they do not trigger commentary in this version.</p>
+    <p class="small">Chrome receives location updates from Android. During development, MockLoc supplies simulated positions through Android location services. Accepted GPS observations are used for geographic POI triggering.</p>
     <button id="startGps">Start GPS Updates</button>
     <button id="stopGps" class="secondary" disabled>Stop GPS Updates</button>
     <div id="gpsStatus" class="status">GPS has not been started.</div>
     <div class="readings">
       <div class="reading"><span class="label">Latitude</span><strong id="latitude">—</strong></div>
       <div class="reading"><span class="label">Longitude</span><strong id="longitude">—</strong></div>
-      <div class="reading"><span class="label">Accuracy</span><strong id="accuracy">—</strong></div>
+      <div class="reading"><span class="label">Reported accuracy</span><strong id="accuracy">—</strong></div>
       <div class="reading"><span class="label">Last update</span><strong id="updated">—</strong></div>
+      <div class="reading"><span class="label">Rolling average speed</span><strong id="averageSpeed">Waiting for GPS</strong></div>
+      <div class="reading"><span class="label">POIs in commentary queue</span><strong id="queueCount">0</strong></div>
     </div>
   </section>
 
   <section>
     <h2>2. Load POI content</h2>
-    <p class="small">Select the poi_data.csv file. The CSV must contain these headers: POI_ID, POI_Name, Latitude, Longitude, Commentary_Text, Language.</p>
+    <p class="small">Select I_35_Text_POIs.csv (or another CSV). Required headers: POI_ID, POI_Name, Latitude, Longitude, Commentary_Text, Language.</p>
     <input type="file" id="csvFile" accept=".csv,text/csv">
     <br>
     <button id="loadCsv">Load POI CSV</button>
@@ -61,13 +63,21 @@
   </section>
 
   <section>
-    <h2>3. Commentary simulation (existing test)</h2>
-    <p class="small">This preserves the earlier percentage-based test. It is separate from the GPS test above.</p>
+    <h2>3. Geographic POI triggering</h2>
+    <p class="small">When GPS updates are running and POI data is loaded, this engine calculates straight-line distance to each POI and queues commentary when the calculated lead distance is reached.</p>
+    <div id="triggerStatus" class="status">Load POI data and start GPS to enable geographic triggering.</div>
+    <h3>Current commentary</h3>
+    <div id="commentary">No commentary delivered yet.</div>
+    <h3>Commentary queue</h3>
+    <div id="queueDisplay" class="small">The queue is empty.</div>
+  </section>
+
+  <section>
+    <h2>4. Percentage-based commentary simulation (existing test)</h2>
+    <p class="small">This preserves the earlier percentage-based test. It is independent of geographic GPS triggering; do not run both audio tests at the same time.</p>
     <button id="startSimulation">Start Simulation</button>
     <button id="stopSimulation" class="secondary" disabled>Stop Simulation</button>
     <div id="simulationStatus" class="status">Simulation has not started.</div>
-    <h3>Current commentary</h3>
-    <div id="commentary">No commentary delivered yet.</div>
   </section>
 </main>
 <script>
@@ -78,6 +88,27 @@ let gpsWatchId = null;
 let simulationTimer = null;
 let simulationProgress = 0;
 let simulationStep = 0;
+
+// MVP 1.0 design parameters. Internal speed and distance units are feet and seconds.
+const GPS_ACCURACY_LIMIT_FT = 50;
+const METERS_TO_FEET = 3.280839895;
+const METERS_PER_SECOND_TO_FEET_PER_SECOND = 3.280839895;
+const SPEED_WINDOW_SECONDS = 60;
+const DRIVER_REACTION_SECONDS = 2.0;
+const ASSUMED_DECELERATION_FTPS2 = 11.2;
+const INDEPENDENT_POI_LEAD_SECONDS = 180;
+const REPEAT_INTERVAL_MS = 15 * 60 * 1000;
+const ESTIMATED_SPEECH_WORDS_PER_MINUTE = 150;
+
+let acceptedGpsObservations = [];
+let speedSamples = [];
+let lastAcceptedObservation = null;
+let currentPosition = null;
+let commentaryQueue = [];
+let isSpeakingGeographic = false;
+let currentUtterance = null;
+let currentPlayback = null;
+let lastPlaybackFinished = new Map();
 
 const requiredHeaders = ['POI_ID', 'POI_Name', 'Latitude', 'Longitude', 'Commentary_Text', 'Language'];
 const byId = id => document.getElementById(id);
@@ -110,7 +141,7 @@ function parseCSV(text) {
 
 function loadCSV() {
   const file = byId('csvFile').files[0];
-  if (!file) { setStatus('csvStatus', 'Please select poi_data.csv first.', 'warn'); return; }
+  if (!file) { setStatus('csvStatus', 'Please select the POI CSV file first.', 'warn'); return; }
   const reader = new FileReader();
   reader.onload = () => {
     try {
@@ -130,11 +161,12 @@ function loadCSV() {
         return { id: get('POI_ID'), name: get('POI_Name'), latitude: lat, longitude: lon,
           commentary: get('Commentary_Text'), language: get('Language'), reached: false };
       });
+      resetGeographicEngine();
       poiList = loaded;
       displayPOIs();
       setStatus('csvStatus', poiList.length + ' POIs loaded successfully.', 'good');
       byId('commentary').textContent = 'No commentary delivered yet.';
-      setStatus('simulationStatus', 'POI data loaded. Ready for the percentage-based simulation.');
+      setStatus('triggerStatus', 'POI data loaded. Geographic triggering will begin when GPS updates are running.');
     } catch (err) {
       setStatus('csvStatus', 'CSV load error: ' + err.message, 'warn');
     }
@@ -147,13 +179,226 @@ function displayPOIs() {
   if (!poiList.length) { byId('poiTable').innerHTML = ''; return; }
   let html = '<table><thead><tr><th>POI ID</th><th>POI Name</th><th>Latitude</th><th>Longitude</th><th>Status</th></tr></thead><tbody>';
   poiList.forEach(p => {
-    html += '<tr><td>' + escapeHtml(p.id) + '</td><td>' + escapeHtml(p.name) + '</td><td>' + p.latitude + '</td><td>' + p.longitude + '</td><td class="' + (p.reached ? 'reached' : '') + '">' + (p.reached ? 'REACHED' : 'Pending') + '</td></tr>';
+    html += '<tr><td>' + escapeHtml(p.id) + '</td><td>' + escapeHtml(p.name) + '</td><td>' + p.latitude + '</td><td>' + p.longitude + '</td><td class="' + (p.reached ? 'reached' : '') + '">' + (p.reached ? 'DELIVERED' : 'Pending') + '</td></tr>';
   });
   byId('poiTable').innerHTML = html + '</tbody></table>';
 }
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+// Haversine distance, returned in feet.
+function distanceFeet(lat1, lon1, lat2, lon2) {
+  const earthRadiusMeters = 6371000;
+  const toRadians = degrees => degrees * Math.PI / 180;
+  const dLat = toRadians(lat2 - lat1);
+  const dLon = toRadians(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRadians(lat1)) * Math.cos(toRadians(lat2)) * Math.sin(dLon / 2) ** 2;
+  const meters = 2 * earthRadiusMeters * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return meters * METERS_TO_FEET;
+}
+
+function resetGeographicEngine() {
+  acceptedGpsObservations = [];
+  speedSamples = [];
+  lastAcceptedObservation = null;
+  currentPosition = null;
+  commentaryQueue = [];
+  isSpeakingGeographic = false;
+  currentUtterance = null;
+  currentPlayback = null;
+  lastPlaybackFinished = new Map();
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  byId('queueCount').textContent = '0';
+  byId('queueDisplay').textContent = 'The queue is empty.';
+}
+
+function addSpeedSample(timestamp, speedFps) {
+  if (!Number.isFinite(speedFps) || speedFps < 0) return;
+  speedSamples.push({ timestamp, speedFps });
+  const cutoff = timestamp - SPEED_WINDOW_SECONDS * 1000;
+  while (speedSamples.length > 2 && speedSamples[1].timestamp < cutoff) speedSamples.shift();
+}
+
+function calculateRollingAverageSpeed(now) {
+  if (speedSamples.length < 2) return null;
+  const cutoff = now - SPEED_WINDOW_SECONDS * 1000;
+  let weightedSpeed = 0;
+  let totalSeconds = 0;
+  for (let i = 0; i < speedSamples.length; i++) {
+    const sample = speedSamples[i];
+    const nextTime = i + 1 < speedSamples.length ? speedSamples[i + 1].timestamp : now;
+    const start = Math.max(sample.timestamp, cutoff);
+    const end = Math.min(nextTime, now);
+    if (end > start) {
+      const seconds = (end - start) / 1000;
+      weightedSpeed += sample.speedFps * seconds;
+      totalSeconds += seconds;
+    }
+  }
+  return totalSeconds > 0 ? weightedSpeed / totalSeconds : null;
+}
+
+function estimatedCommentarySeconds(poi) {
+  const words = String(poi.commentary || '').trim().split(/\s+/).filter(Boolean).length;
+  return words === 0 ? 0 : words / (ESTIMATED_SPEECH_WORDS_PER_MINUTE / 60);
+}
+
+function remainingCurrentCommentarySeconds() {
+  if (!currentPlayback) return 0;
+  const elapsed = (Date.now() - currentPlayback.startedAt) / 1000;
+  return Math.max(0, currentPlayback.estimatedSeconds - elapsed);
+}
+
+function stoppingDistanceFeet(speedFps) {
+  const reactionDistance = speedFps * DRIVER_REACTION_SECONDS;
+  const brakingDistance = (speedFps * speedFps) / (2 * ASSUMED_DECELERATION_FTPS2);
+  return reactionDistance + brakingDistance;
+}
+
+function isRepeatEligible(poi, now) {
+  const finishedAt = lastPlaybackFinished.get(poi.id);
+  return finishedAt === undefined || now - finishedAt >= REPEAT_INTERVAL_MS;
+}
+
+function evaluateGeographicTriggers(now, averageSpeedFps) {
+  if (!currentPosition || averageSpeedFps === null || averageSpeedFps <= 0 || !poiList.length) return;
+
+  const candidates = poiList
+    .filter(poi => (!poi.reached || isRepeatEligible(poi, now)) &&
+      !commentaryQueue.some(item => item.poi.id === poi.id) &&
+      !(currentPlayback && currentPlayback.poi.id === poi.id) && isRepeatEligible(poi, now))
+    .map(poi => ({ poi, distance: distanceFeet(currentPosition.latitude, currentPosition.longitude, poi.latitude, poi.longitude) }))
+    .sort((a, b) => a.distance - b.distance);
+
+  let precedingCommentarySeconds = remainingCurrentCommentarySeconds() +
+    commentaryQueue.reduce((sum, item) => sum + item.estimatedSeconds, 0);
+  let hasPrecedingCommentary = isSpeakingGeographic || commentaryQueue.length > 0;
+
+  for (const candidate of candidates) {
+    const ownDuration = estimatedCommentarySeconds(candidate.poi);
+    const leadSeconds = hasPrecedingCommentary ? 0 : INDEPENDENT_POI_LEAD_SECONDS;
+    const requiredDistance = stoppingDistanceFeet(averageSpeedFps) +
+      averageSpeedFps * (precedingCommentarySeconds + ownDuration + leadSeconds);
+    if (candidate.distance <= requiredDistance) {
+      commentaryQueue.push({ poi: candidate.poi, estimatedSeconds: ownDuration });
+      candidate.poi.queued = true;
+      precedingCommentarySeconds += ownDuration;
+      hasPrecedingCommentary = true;
+      setStatus('triggerStatus',
+        candidate.poi.name + ' queued at ' + Math.round(candidate.distance) +
+        ' ft. Required lead distance: ' + Math.round(requiredDistance) + ' ft.');
+      updateQueueDisplay();
+      startNextGeographicCommentary();
+    }
+  }
+}
+
+function updateQueueDisplay() {
+  const names = commentaryQueue.map(item => item.poi.name);
+  byId('queueCount').textContent = String(names.length);
+  byId('queueDisplay').textContent = names.length ? names.join('  →  ') : 'The queue is empty.';
+}
+
+function finishGeographicCommentary(poi) {
+  lastPlaybackFinished.set(poi.id, Date.now());
+  poi.reached = true;
+  poi.queued = false;
+  displayPOIs();
+  isSpeakingGeographic = false;
+  currentUtterance = null;
+  currentPlayback = null;
+  updateQueueDisplay();
+  startNextGeographicCommentary();
+}
+
+function startNextGeographicCommentary() {
+  if (isSpeakingGeographic || commentaryQueue.length === 0) return;
+  const item = commentaryQueue.shift();
+  const poi = item.poi;
+  poi.queued = false;
+  updateQueueDisplay();
+
+  // Empty commentary is completed without creating a speech playback event.
+  if (!String(poi.commentary || '').trim()) {
+    finishGeographicCommentary(poi);
+    return;
+  }
+  if (!('speechSynthesis' in window)) {
+    setStatus('triggerStatus', 'This browser does not support speech synthesis; queued commentary cannot be played.', 'warn');
+    commentaryQueue.unshift(item);
+    updateQueueDisplay();
+    return;
+  }
+
+  isSpeakingGeographic = true;
+  currentPlayback = { poi, startedAt: Date.now(), estimatedSeconds: item.estimatedSeconds };
+  byId('commentary').textContent = poi.commentary;
+  const utterance = new SpeechSynthesisUtterance(poi.commentary);
+  if (poi.language && /^[a-z]{2,3}(-[A-Za-z0-9]+)*$/i.test(poi.language)) utterance.lang = poi.language;
+  utterance.rate = 1.0;
+  currentUtterance = utterance;
+  utterance.onend = () => {
+    if (currentUtterance === utterance) finishGeographicCommentary(poi);
+  };
+  utterance.onerror = () => {
+    if (currentUtterance === utterance) {
+      setStatus('triggerStatus', 'Speech playback error for ' + poi.name + '. The POI will be marked delivered to prevent an immediate retry.', 'warn');
+      finishGeographicCommentary(poi);
+    }
+  };
+  byId('triggerStatus').textContent = 'Playing commentary for ' + poi.name + '.';
+  window.speechSynthesis.speak(utterance);
+}
+
+function processGPSPosition(position) {
+  const c = position.coords;
+  const timestamp = Number(position.timestamp) || Date.now();
+  const accuracyFeet = Number.isFinite(c.accuracy) ? c.accuracy * METERS_TO_FEET : Infinity;
+
+  byId('latitude').textContent = c.latitude.toFixed(6);
+  byId('longitude').textContent = c.longitude.toFixed(6);
+  byId('accuracy').textContent = Number.isFinite(accuracyFeet) ?
+    '±' + Math.round(accuracyFeet) + ' ft (' + Math.round(c.accuracy) + ' m)' : 'Not reported';
+  byId('updated').textContent = new Date(timestamp).toLocaleTimeString();
+
+  if (accuracyFeet > GPS_ACCURACY_LIMIT_FT) {
+    setStatus('gpsStatus', 'GPS update displayed but excluded from calculations: reported accuracy is ' +
+      Math.round(accuracyFeet) + ' ft; limit is ' + GPS_ACCURACY_LIMIT_FT + ' ft.', 'warn');
+    return;
+  }
+
+  const observation = { latitude: c.latitude, longitude: c.longitude, timestamp, accuracyFeet };
+  let speedFps = null;
+  if (Number.isFinite(c.speed) && c.speed >= 0) {
+    speedFps = c.speed * METERS_PER_SECOND_TO_FEET_PER_SECOND;
+  } else if (lastAcceptedObservation && timestamp > lastAcceptedObservation.timestamp) {
+    const elapsedSeconds = (timestamp - lastAcceptedObservation.timestamp) / 1000;
+    const movedFeet = distanceFeet(lastAcceptedObservation.latitude, lastAcceptedObservation.longitude,
+      observation.latitude, observation.longitude);
+    speedFps = movedFeet / elapsedSeconds;
+  }
+
+  acceptedGpsObservations.push(observation);
+  const observationCutoff = timestamp - SPEED_WINDOW_SECONDS * 1000;
+  acceptedGpsObservations = acceptedGpsObservations.filter(o => o.timestamp >= observationCutoff);
+  lastAcceptedObservation = observation;
+  currentPosition = observation;
+
+  if (speedFps !== null) addSpeedSample(timestamp, speedFps);
+  const averageSpeedFps = calculateRollingAverageSpeed(timestamp);
+  if (averageSpeedFps !== null) {
+    const mph = averageSpeedFps * 3600 / 5280;
+    byId('averageSpeed').textContent = mph.toFixed(1) + ' mph';
+    evaluateGeographicTriggers(timestamp, averageSpeedFps);
+  } else {
+    byId('averageSpeed').textContent = 'Building 60-second average';
+    setStatus('triggerStatus', 'Collecting accepted GPS observations to establish the rolling speed average.');
+  }
+  setStatus('gpsStatus', 'Receiving accepted location updates from Android. Accuracy: ' +
+    Math.round(accuracyFeet) + ' ft.', 'good');
 }
 
 function startGPS() {
@@ -164,12 +409,7 @@ function startGPS() {
   if (gpsWatchId !== null) return;
   setStatus('gpsStatus', 'Requesting location permission and waiting for a GPS update…');
   gpsWatchId = navigator.geolocation.watchPosition(position => {
-    const c = position.coords;
-    byId('latitude').textContent = c.latitude.toFixed(6);
-    byId('longitude').textContent = c.longitude.toFixed(6);
-    byId('accuracy').textContent = Number.isFinite(c.accuracy) ? '±' + Math.round(c.accuracy) + ' m' : 'Not reported';
-    byId('updated').textContent = new Date(position.timestamp).toLocaleTimeString();
-    setStatus('gpsStatus', 'Receiving location updates from Android. Timestamp: ' + new Date(position.timestamp).toLocaleString(), 'good');
+    processGPSPosition(position);
   }, error => {
     let message;
     if (error.code === 1) message = 'Location permission denied. Allow location access for Chrome in Android Settings, then try again.';
@@ -188,7 +428,7 @@ function stopGPS(showMessage = true) {
   gpsWatchId = null;
   byId('startGps').disabled = false;
   byId('stopGps').disabled = true;
-  if (showMessage) setStatus('gpsStatus', 'GPS updates stopped.');
+  if (showMessage) setStatus('gpsStatus', 'GPS updates stopped. Geographic triggering is paused.');
 }
 
 function speakCommentary(poi) {
@@ -203,7 +443,9 @@ function speakCommentary(poi) {
 function startSimulation() {
   if (!poiList.length) { setStatus('simulationStatus', 'Load the POI CSV before starting the simulation.', 'warn'); return; }
   stopSimulation(false);
-  poiList.forEach(p => p.reached = false);
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  resetGeographicEngine();
+  poiList.forEach(p => { p.reached = false; p.queued = false; });
   displayPOIs();
   simulationProgress = 0;
   simulationStep = 0;
